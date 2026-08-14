@@ -29,6 +29,9 @@ from qdrant_client.http.models import VectorParams, Distance
 from llama_index.embeddings.ollama import OllamaEmbedding
 from llama_index.llms.ollama import Ollama
 
+from llama_index.core import StorageContext
+from llama_index.storage.docstore.mongodb import MongoDocumentStore
+
 app = FastAPI(title="LlamaIndex Multi-Model Hybrid Graph + Vector RAG Server")
 
 app.add_middleware(
@@ -45,7 +48,7 @@ NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password123")
 QDRANT_URL = os.getenv("QDRANT_URL", "http://qdrant:6333")
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://ollama:11434")
-
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://root:password123@mongodb:27017")
 query_engine = None
 
 # --- LLM and Embedding Configuration ---
@@ -154,6 +157,25 @@ def build_query_engine():
 def initialize_rag():
     global query_engine
     query_engine = build_query_engine()
+
+
+def get_storage_context():
+    qdrant_client = QdrantClient(url=QDRANT_URL)
+    vector_store = QdrantVectorStore(client=qdrant_client, collection_name="graph_rag_vectors")
+    graph_store = Neo4jGraphStore(username=NEO4J_USER, password=NEO4J_PASSWORD, url=NEO4J_URL)
+
+    # Mongo Document Store
+    docstore = MongoDocumentStore.from_uri(
+        uri=MONGO_URI,
+        db_name="graph_rag_db",
+        namespace="docstore"
+    )
+
+    return StorageContext.from_defaults(
+        vector_store=vector_store,
+        graph_store=graph_store,
+        docstore=docstore,
+    )
 
 
 def process_file_background(file_path: str):

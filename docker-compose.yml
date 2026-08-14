@@ -109,8 +109,22 @@ services:
     depends_on:
       - llama-backend
 
+  # --- 7. Mongodb for Docstore ---
+  mongodb:
+      image: mongo:latest
+      container_name: mongo-docstore
+      ports:
+        - "27017:27017"
+      environment:
+        - MONGO_INITDB_ROOT_USERNAME=root
+        - MONGO_INITDB_ROOT_PASSWORD=password123
+      volumes:
+        - mongo_data:/data/db
+
+
 volumes:
   ollama_data:
   qdrant_data:
   neo4j_data:
   open_webui_data:
+  mongo_data:
