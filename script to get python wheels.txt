@@ -1,0 +1,25 @@
+# Create local wheel directories for backend and frontend
+mkdir -p backend/wheels frontend/wheels
+
+# Download all required wheels without installing them
+pip download -r backend/requirements.txt -d backend/wheels
+pip download -r frontend/requirements.txt -d frontend/wheels
+
+
+Dockerfile
+
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Copy offline wheels and requirements
+COPY wheels/ /app/wheels/
+COPY requirements.txt .
+
+# Install dependencies strictly offline
+RUN pip install --no-index --find-links=/app/wheels -r requirements.txt
+
+COPY . .
+
+EXPOSE 8000
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"
