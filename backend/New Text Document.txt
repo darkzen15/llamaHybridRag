@@ -1,0 +1,1637 @@
+import os
+import time
+import json
+import uuid
+import shutil
+import asyncio
+import traceback
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from llama_index.core import (
+    Settings,
+    SimpleDirectoryReader,
+    StorageContext,
+    VectorStoreIndex,
+    PropertyGraphIndex,
+    Document,
+)
+from llama_index.core.node_parser import (
+    HierarchicalNodeParser,
+    get_leaf_nodes,
+)
+from llama_index.core.indices.property_graph import DynamicLLMPathExtractor
+from llama_index.core.query_engine import RetrieverQueryEngine
+from llama_index.core.retrievers import (
+    QueryFusionRetriever,
+    AutoMergingRetriever,
+)
+
+from llama_index.vector_stores.qdrant import QdrantVectorStore
+from llama_index.graph_stores.neo4j import Neo4jPropertyGraphStore
+from qdrant_client import QdrantClient
+from qdrant_client.http.models import VectorParams, Distance
+
+from llama_index.embeddings.ollama import OllamaEmbedding
+from llama_index.llms.ollama import Ollama
+
+from llama_index.storage.docstore.mongodb import MongoDocumentStore
+
+
+# ============================================================================
+# APPLICATION
+# ============================================================================
+
+app = FastAPI(
+    title="LlamaIndex Multi-Model Hybrid Graph + Vector RAG Server",
+    version="2.0.0",
+)
+
+
+# ============================================================================
+# CORS
+# ============================================================================
+
+CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=(
+        ["*"]
+        if CORS_ORIGINS == "*"
+        else [x.strip() for x in CORS_ORIGINS.split(",") if x.strip()]
+    ),
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ============================================================================
+# ENVIRONMENT / CONFIGURATION
+# ============================================================================
+
+NEO4J_URL = os.getenv(
+    "NEO4J_URL",
+    "bolt://neo4j:7687",
+)
+
+NEO4J_USER = os.getenv(
+    "NEO4J_USER",
+    "neo4j",
+)
+
+NEO4J_PASSWORD = os.getenv(
+    "NEO4J_PASSWORD",
+    "password123",
+)
+
+QDRANT_URL = os.getenv(
+    "QDRANT_URL",
+    "http://qdrant:6333",
+)
+
+OLLAMA_HOST = os.getenv(
+    "OLLAMA_HOST",
+    "http://ollama:11434",
+)
+
+MONGO_URI = os.getenv(
+    "MONGO_URI",
+    "mongodb://root:password123@mongodb:27017",
+)
+
+
+# ============================================================================
+# MODEL CONFIGURATION
+# ============================================================================
+
+CHAT_MODEL = os.getenv(
+    "CHAT_MODEL",
+    "gemma4:12b",
+)
+
+KG_MODEL = os.getenv(
+    "KG_MODEL",
+    "llama3.1",
+)
+
+EMBED_MODEL = os.getenv(
+    "EMBED_MODEL",
+    "nomic-embed-text",
+)
+
+
+# ============================================================================
+# RAG TUNING
+# ============================================================================
+
+# Hierarchical chunks:
+#
+#   2048 = root
+#    512 = intermediate
+#    256 = leaf
+#
+# 256 leaves substantially reduce embedding count compared with 128 while
+# still retaining useful retrieval granularity.
+ROOT_CHUNK_SIZE = int(
+    os.getenv("ROOT_CHUNK_SIZE", "2048")
+)
+
+MIDDLE_CHUNK_SIZE = int(
+    os.getenv("MIDDLE_CHUNK_SIZE", "512")
+)
+
+LEAF_CHUNK_SIZE = int(
+    os.getenv("LEAF_CHUNK_SIZE", "256")
+)
+
+
+# Number of vectors retrieved before AutoMerging.
+VECTOR_TOP_K = int(
+    os.getenv("VECTOR_TOP_K", "8")
+)
+
+# Number of graph results.
+GRAPH_TOP_K = int(
+    os.getenv("GRAPH_TOP_K", "3")
+)
+
+# Number of final fused results.
+HYBRID_TOP_K = int(
+    os.getenv("HYBRID_TOP_K", "5")
+)
+
+
+# AutoMerging threshold.
+AUTO_MERGE_RATIO = float(
+    os.getenv("AUTO_MERGE_RATIO", "0.5")
+)
+
+
+# ============================================================================
+# INGESTION TUNING
+# ============================================================================
+
+ENABLE_KG_EXTRACTION = (
+    os.getenv(
+        "ENABLE_KG_EXTRACTION",
+        "true",
+    ).lower()
+    == "true"
+)
+
+KG_NUM_WORKERS = int(
+    os.getenv("KG_NUM_WORKERS", "4")
+)
+
+KG_MAX_TRIPLETS = int(
+    os.getenv("KG_MAX_TRIPLETS", "8")
+)
+
+EMBED_BATCH_SIZE = int(
+    os.getenv("EMBED_BATCH_SIZE", "20")
+)
+
+
+# ============================================================================
+# CONCURRENCY
+# ============================================================================
+
+# Prevent several expensive Gemma queries from simultaneously consuming
+# all Ollama resources.
+QUERY_CONCURRENCY = int(
+    os.getenv("QUERY_CONCURRENCY", "2")
+)
+
+query_semaphore = asyncio.Semaphore(
+    QUERY_CONCURRENCY
+)
+
+
+# Only allow a small number of ingestion jobs to wait in memory.
+INGESTION_QUEUE_SIZE = int(
+    os.getenv("INGESTION_QUEUE_SIZE", "2")
+)
+
+ingestion_queue: Optional[asyncio.Queue] = None
+ingestion_worker_task: Optional[asyncio.Task] = None
+
+
+# ============================================================================
+# FILE LIMITS
+# ============================================================================
+
+MAX_UPLOAD_MB = int(
+    os.getenv("MAX_UPLOAD_MB", "250")
+)
+
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+
+DATA_DIR = Path(
+    os.getenv("DATA_DIR", "./data")
+)
+
+DATA_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+# ============================================================================
+# QDRANT
+# ============================================================================
+
+QDRANT_COLLECTION = os.getenv(
+    "QDRANT_COLLECTION",
+    "graph_rag_vectors",
+)
+
+# IMPORTANT:
+#
+# This is intentionally NOT used to automatically recreate the collection.
+#
+# If you change embedding models/dimensions, the application will fail with
+# an explicit error rather than silently destroying your vector database.
+EXPECTED_EMBEDDING_DIM = int(
+    os.getenv("EXPECTED_EMBEDDING_DIM", "768")
+)
+
+
+# ============================================================================
+# GLOBAL CLIENTS / STATE
+# ============================================================================
+
+qdrant_client: Optional[QdrantClient] = None
+graph_store: Optional[Neo4jPropertyGraphStore] = None
+docstore: Optional[MongoDocumentStore] = None
+storage_context: Optional[StorageContext] = None
+
+query_engine = None
+
+rag_status = "starting"
+rag_error: Optional[str] = None
+
+
+# ============================================================================
+# INGESTION JOB STATE
+# ============================================================================
+
+ingestion_jobs: Dict[str, Dict[str, Any]] = {}
+
+
+# ============================================================================
+# LLM / EMBEDDING CONFIGURATION
+# ============================================================================
+
+chat_llm = Ollama(
+    model=CHAT_MODEL,
+    base_url=OLLAMA_HOST,
+    request_timeout=300.0,
+    additional_kwargs={
+        "num_ctx": 16384,
+        "num_batch": 4096,
+    },
+)
+
+
+kg_llm = Ollama(
+    model=KG_MODEL,
+    base_url=OLLAMA_HOST,
+    request_timeout=300.0,
+    additional_kwargs={
+        "num_ctx": 8192,
+        "num_batch": 4096,
+    },
+)
+
+
+embed_model = OllamaEmbedding(
+    model_name=EMBED_MODEL,
+    base_url=OLLAMA_HOST,
+    embed_batch_size=EMBED_BATCH_SIZE,
+    ollama_additional_kwargs={
+        "num_ctx": 8192,
+        "num_batch": 4096,
+    },
+)
+
+
+Settings.llm = chat_llm
+Settings.embed_model = embed_model
+
+
+# ============================================================================
+# HIERARCHICAL PARSER
+# ============================================================================
+
+hierarchical_parser = HierarchicalNodeParser.from_defaults(
+    chunk_sizes=[
+        ROOT_CHUNK_SIZE,
+        MIDDLE_CHUNK_SIZE,
+        LEAF_CHUNK_SIZE,
+    ]
+)
+
+
+# ============================================================================
+# ROOT NODE HELPER
+# ============================================================================
+
+def get_root_nodes_safe(all_nodes):
+    """
+    Return only top-level nodes.
+
+    KG extraction is deliberately restricted to roots because running an LLM
+    extractor over every hierarchy level produces substantially more LLM work.
+    """
+    try:
+        from llama_index.core.node_parser import get_root_nodes
+
+        return get_root_nodes(all_nodes)
+
+    except ImportError:
+        return [
+            node
+            for node in all_nodes
+            if node.parent_node is None
+        ]
+
+
+# ============================================================================
+# DATABASE INITIALIZATION
+# ============================================================================
+
+def initialize_clients():
+    """
+    Create long-lived database clients.
+
+    These are reused instead of creating Qdrant/Neo4j/Mongo objects for every
+    request or ingestion job.
+    """
+
+    global qdrant_client
+    global graph_store
+    global docstore
+    global storage_context
+
+    if qdrant_client is None:
+        qdrant_client = QdrantClient(
+            url=QDRANT_URL
+        )
+
+    if graph_store is None:
+        graph_store = Neo4jPropertyGraphStore(
+            username=NEO4J_USER,
+            password=NEO4J_PASSWORD,
+            url=NEO4J_URL,
+        )
+
+    if docstore is None:
+        docstore = MongoDocumentStore.from_uri(
+            uri=MONGO_URI,
+            db_name="graph_rag_db",
+            namespace="docstore",
+        )
+
+    ensure_qdrant_collection()
+
+    if storage_context is None:
+        vector_store = QdrantVectorStore(
+            client=qdrant_client,
+            collection_name=QDRANT_COLLECTION,
+        )
+
+        storage_context = StorageContext.from_defaults(
+            vector_store=vector_store,
+            graph_store=graph_store,
+            docstore=docstore,
+        )
+
+
+def ensure_qdrant_collection():
+    """
+    Ensure the Qdrant collection exists.
+
+    IMPORTANT:
+    A dimension mismatch is treated as an error.
+
+    We deliberately do NOT call recreate_collection() because that can destroy
+    an entire production vector index.
+    """
+
+    if qdrant_client is None:
+        raise RuntimeError(
+            "Qdrant client has not been initialized."
+        )
+
+    exists = qdrant_client.collection_exists(
+        QDRANT_COLLECTION
+    )
+
+    if not exists:
+        print(
+            f"Creating Qdrant collection "
+            f"'{QDRANT_COLLECTION}' "
+            f"with dimension {EXPECTED_EMBEDDING_DIM}"
+        )
+
+        qdrant_client.create_collection(
+            collection_name=QDRANT_COLLECTION,
+            vectors_config=VectorParams(
+                size=EXPECTED_EMBEDDING_DIM,
+                distance=Distance.COSINE,
+            ),
+        )
+
+        return
+
+    info = qdrant_client.get_collection(
+        QDRANT_COLLECTION
+    )
+
+    current_dim = info.config.params.vectors.size
+
+    if current_dim != EXPECTED_EMBEDDING_DIM:
+        raise RuntimeError(
+            "Qdrant embedding dimension mismatch: "
+            f"collection={current_dim}, "
+            f"configured={EXPECTED_EMBEDDING_DIM}. "
+            "The application will not automatically delete/recreate "
+            "the collection. Migrate or explicitly recreate it."
+        )
+
+
+def get_storage_context() -> StorageContext:
+    """
+    Return the shared storage context.
+    """
+
+    initialize_clients()
+
+    if storage_context is None:
+        raise RuntimeError(
+            "Storage context failed to initialize."
+        )
+
+    return storage_context
+
+
+# ============================================================================
+# QUERY ENGINE
+# ============================================================================
+
+def build_query_engine():
+    """
+    Build the hybrid vector + graph query engine.
+
+    This function is only called during initialization/recovery, not for every
+    query.
+    """
+
+    storage = get_storage_context()
+
+    # ------------------------------------------------------------------------
+    # Vector index
+    # ------------------------------------------------------------------------
+
+    vector_store = storage.vector_store
+
+    vector_index = VectorStoreIndex.from_vector_store(
+        vector_store=vector_store
+    )
+
+    base_vector_retriever = vector_index.as_retriever(
+        similarity_top_k=VECTOR_TOP_K
+    )
+
+    # ------------------------------------------------------------------------
+    # Auto merging
+    # ------------------------------------------------------------------------
+
+    auto_merging_vector_retriever = AutoMergingRetriever(
+        vector_retriever=base_vector_retriever,
+        storage_context=storage,
+        simple_ratio_thresh=AUTO_MERGE_RATIO,
+    )
+
+    # ------------------------------------------------------------------------
+    # Graph retriever
+    # ------------------------------------------------------------------------
+
+    pg_index = PropertyGraphIndex(
+        nodes=[],
+        property_graph_store=storage.graph_store,
+        embed_kg_nodes=False,
+    )
+
+    kg_retriever = pg_index.as_retriever(
+        similarity_top_k=GRAPH_TOP_K
+    )
+
+    # ------------------------------------------------------------------------
+    # Hybrid retrieval
+    # ------------------------------------------------------------------------
+
+    hybrid_retriever = QueryFusionRetriever(
+        retrievers=[
+            auto_merging_vector_retriever,
+            kg_retriever,
+        ],
+        similarity_top_k=HYBRID_TOP_K,
+        num_queries=1,
+        mode="reciprocal_rerank",
+        use_async=True,
+    )
+
+    return RetrieverQueryEngine.from_args(
+        retriever=hybrid_retriever,
+        llm=chat_llm,
+    )
+
+
+# ============================================================================
+# RAG INITIALIZATION
+# ============================================================================
+
+def initialize_rag_once():
+    """
+    Initialize RAG.
+
+    Raises on failure so the retry loop can handle it.
+    """
+
+    global query_engine
+
+    initialize_clients()
+
+    engine = build_query_engine()
+
+    query_engine = engine
+
+    print("RAG engine initialized successfully.")
+
+
+async def rag_initialization_loop():
+    """
+    Retry initialization until dependencies such as Ollama, Qdrant,
+    Neo4j and MongoDB become available.
+
+    This prevents the old situation where one startup failure left the server
+    permanently returning 503.
+    """
+
+    global rag_status
+    global rag_error
+
+    attempt = 0
+
+    while query_engine is None:
+        attempt += 1
+
+        try:
+            rag_status = "initializing"
+
+            print(
+                f"RAG initialization attempt {attempt}"
+            )
+
+            await asyncio.to_thread(
+                initialize_rag_once
+            )
+
+            rag_status = "ready"
+            rag_error = None
+
+            print("RAG status: READY")
+
+            return
+
+        except Exception as exc:
+            rag_status = "degraded"
+            rag_error = str(exc)
+
+            print(
+                "RAG initialization failed:"
+            )
+            traceback.print_exc()
+
+            # Backoff, capped at 30 seconds.
+            delay = min(
+                5 * attempt,
+                30,
+            )
+
+            print(
+                f"Retrying RAG initialization in "
+                f"{delay} seconds..."
+            )
+
+            await asyncio.sleep(delay)
+
+
+# ============================================================================
+# JSON DOCUMENT LOADING
+# ============================================================================
+
+def value_to_text(value: Any) -> str:
+    """
+    Convert JSON values to readable text.
+
+    This preserves useful nested JSON instead of silently discarding fields.
+    """
+
+    if value is None:
+        return "Unknown"
+
+    if isinstance(value, list):
+        if not value:
+            return "None"
+
+        return ", ".join(
+            value_to_text(item)
+            for item in value
+        )
+
+    if isinstance(value, dict):
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ": "),
+        )
+
+    return str(value)
+
+
+def load_incident_records(
+    file_path: str,
+) -> List[Document]:
+    """
+    Load a JSON array as one Document per incident.
+
+    Important:
+    Rather than only indexing five fields, meaningful fields are retained.
+    """
+
+    with open(
+        file_path,
+        "r",
+        encoding="utf-8",
+    ) as f:
+        records = json.load(f)
+
+    if not isinstance(records, list):
+        raise ValueError(
+            "JSON ingestion expects a top-level array."
+        )
+
+    documents = []
+
+    for index, record in enumerate(records):
+
+        if not isinstance(record, dict):
+            print(
+                f"Skipping JSON record {index}: "
+                "expected an object."
+            )
+            continue
+
+        guid = record.get(
+            "guid",
+            str(uuid.uuid4()),
+        )
+
+        lines = []
+
+        # Keep useful structured fields.
+        preferred_fields = [
+            "name",
+            "year",
+            "industry",
+            "attackType",
+            "description",
+            "attacker",
+            "actor",
+            "threatActor",
+            "victim",
+            "target",
+            "country",
+            "location",
+            "impact",
+            "severity",
+            "vulnerability",
+            "malware",
+            "technique",
+            "technology",
+            "mitigation",
+            "resolution",
+            "sources",
+            "references",
+        ]
+
+        handled = set()
+
+        for field in preferred_fields:
+
+            if field not in record:
+                continue
+
+            value = record[field]
+
+            lines.append(
+                f"{field}: {value_to_text(value)}"
+            )
+
+            handled.add(field)
+
+        # Preserve remaining fields rather than silently throwing them away.
+        for field, value in record.items():
+
+            if field in handled:
+                continue
+
+            if field in {
+                "guid",
+            }:
+                continue
+
+            # Avoid turning huge binary/blob-like fields into massive prompts.
+            if isinstance(value, str) and len(value) > 10000:
+                continue
+
+            lines.append(
+                f"{field}: {value_to_text(value)}"
+            )
+
+        text = "\n".join(lines)
+
+        if not text.strip():
+            continue
+
+        documents.append(
+            Document(
+                text=text,
+                metadata={
+                    "guid": guid,
+                    "year": record.get("year"),
+                    "name": record.get("name"),
+                    "source_file": Path(file_path).name,
+                },
+            )
+        )
+
+    return documents
+
+
+# ============================================================================
+# INGESTION
+# ============================================================================
+
+def process_file_background(
+    file_path: str,
+    job_id: str,
+):
+    """
+    Synchronous ingestion function executed in a worker thread.
+
+    The ingestion queue ensures that multiple uploads don't all invoke Ollama
+    simultaneously.
+    """
+
+    started = time.time()
+
+    def set_job(
+        status: str,
+        **extra,
+    ):
+        job = ingestion_jobs.get(job_id)
+
+        if job is not None:
+            job["status"] = status
+            job.update(extra)
+
+    try:
+
+        set_job(
+            "loading",
+            started_at=time.time(),
+        )
+
+        extension = Path(
+            file_path
+        ).suffix.lower()
+
+        # --------------------------------------------------------------------
+        # Load
+        # --------------------------------------------------------------------
+
+        if extension == ".json":
+
+            documents = load_incident_records(
+                file_path
+            )
+
+        else:
+
+            reader = SimpleDirectoryReader(
+                input_files=[file_path]
+            )
+
+            documents = reader.load_data()
+
+        if not documents:
+            raise ValueError(
+                "No valid text content found."
+            )
+
+        print(
+            f"[{job_id}] Loaded "
+            f"{len(documents)} document(s) "
+            f"in {time.time() - started:.1f}s"
+        )
+
+        set_job(
+            "parsed",
+            documents=len(documents),
+        )
+
+        # --------------------------------------------------------------------
+        # Storage
+        # --------------------------------------------------------------------
+
+        storage = get_storage_context()
+
+        # --------------------------------------------------------------------
+        # Hierarchical parsing
+        # --------------------------------------------------------------------
+
+        parse_started = time.time()
+
+        all_nodes = (
+            hierarchical_parser
+            .get_nodes_from_documents(documents)
+        )
+
+        leaf_nodes = get_leaf_nodes(
+            all_nodes
+        )
+
+        print(
+            f"[{job_id}] Parsed "
+            f"{len(all_nodes)} nodes / "
+            f"{len(leaf_nodes)} leaves "
+            f"in {time.time() - parse_started:.1f}s"
+        )
+
+        set_job(
+            "storing",
+            nodes=len(all_nodes),
+            leaves=len(leaf_nodes),
+        )
+
+        # --------------------------------------------------------------------
+        # Docstore
+        # --------------------------------------------------------------------
+
+        docstore_started = time.time()
+
+        storage.docstore.add_documents(
+            all_nodes
+        )
+
+        print(
+            f"[{job_id}] Docstore write: "
+            f"{time.time() - docstore_started:.1f}s"
+        )
+
+        # --------------------------------------------------------------------
+        # Vector indexing
+        # --------------------------------------------------------------------
+
+        vector_started = time.time()
+
+        if leaf_nodes:
+            VectorStoreIndex(
+                leaf_nodes,
+                storage_context=storage,
+            )
+
+        vector_time = (
+            time.time()
+            - vector_started
+        )
+
+        print(
+            f"[{job_id}] Embedded "
+            f"{len(leaf_nodes)} leaves "
+            f"in {vector_time:.1f}s"
+        )
+
+        set_job(
+            "vector_indexed",
+            embedded_nodes=len(leaf_nodes),
+        )
+
+        # --------------------------------------------------------------------
+        # KG
+        # --------------------------------------------------------------------
+
+        if (
+            ENABLE_KG_EXTRACTION
+            and all_nodes
+        ):
+
+            root_nodes = (
+                get_root_nodes_safe(
+                    all_nodes
+                )
+            )
+
+            print(
+                f"[{job_id}] "
+                f"{len(root_nodes)} root nodes "
+                "selected for KG extraction"
+            )
+
+            if root_nodes:
+
+                set_job(
+                    "kg_processing",
+                    root_nodes=len(root_nodes),
+                )
+
+                kg_started = time.time()
+
+                kg_extractor = (
+                    DynamicLLMPathExtractor(
+                        llm=kg_llm,
+                        num_workers=KG_NUM_WORKERS,
+                        max_triplets_per_chunk=KG_MAX_TRIPLETS,
+                    )
+                )
+
+                PropertyGraphIndex(
+                    nodes=root_nodes,
+                    kg_extractors=[
+                        kg_extractor
+                    ],
+                    property_graph_store=(
+                        storage.graph_store
+                    ),
+                    embed_kg_nodes=False,
+                    show_progress=True,
+                )
+
+                print(
+                    f"[{job_id}] KG extraction: "
+                    f"{time.time() - kg_started:.1f}s"
+                )
+
+        else:
+
+            print(
+                f"[{job_id}] KG extraction disabled."
+            )
+
+        total_time = (
+            time.time()
+            - started
+        )
+
+        set_job(
+            "completed",
+            completed_at=time.time(),
+            elapsed_seconds=round(
+                total_time,
+                2,
+            ),
+        )
+
+        print(
+            f"[{job_id}] "
+            f"TOTAL INGESTION TIME: "
+            f"{total_time:.1f}s"
+        )
+
+    except Exception as exc:
+
+        print(
+            f"[{job_id}] INGESTION FAILED:"
+        )
+
+        traceback.print_exc()
+
+        set_job(
+            "failed",
+            error=str(exc),
+            completed_at=time.time(),
+            elapsed_seconds=round(
+                time.time() - started,
+                2,
+            ),
+        )
+
+    finally:
+
+        # Delete temporary uploaded file after processing.
+        try:
+            Path(file_path).unlink(
+                missing_ok=True
+            )
+        except Exception:
+            pass
+
+
+# ============================================================================
+# INGESTION QUEUE WORKER
+# ============================================================================
+
+async def ingestion_worker():
+    """
+    Single controlled ingestion worker.
+
+    This prevents five simultaneous uploads from starting five independent
+    Ollama extraction workloads.
+    """
+
+    global ingestion_queue
+
+    if ingestion_queue is None:
+        raise RuntimeError(
+            "Ingestion queue has not been initialized."
+        )
+
+    while True:
+
+        job = await ingestion_queue.get()
+
+        try:
+
+            await asyncio.to_thread(
+                process_file_background,
+                job["file_path"],
+                job["job_id"],
+            )
+
+        except Exception:
+
+            traceback.print_exc()
+
+        finally:
+
+            ingestion_queue.task_done()
+
+
+# ============================================================================
+# STARTUP
+# ============================================================================
+
+@app.on_event("startup")
+async def startup_event():
+
+    global ingestion_queue
+    global ingestion_worker_task
+
+    ingestion_queue = asyncio.Queue(
+        maxsize=INGESTION_QUEUE_SIZE
+    )
+
+    ingestion_worker_task = asyncio.create_task(
+        ingestion_worker()
+    )
+
+    # Don't block Uvicorn startup while Ollama/Qdrant/Neo4j/Mongo become ready.
+    asyncio.create_task(
+        rag_initialization_loop()
+    )
+
+    print(
+        "Application startup complete."
+    )
+
+
+# ============================================================================
+# HEALTH
+# ============================================================================
+
+@app.get("/health")
+async def health():
+
+    return {
+        "status": rag_status,
+        "ready": query_engine is not None,
+        "error": rag_error,
+        "models": {
+            "chat": CHAT_MODEL,
+            "kg": KG_MODEL,
+            "embedding": EMBED_MODEL,
+        },
+        "retrieval": {
+            "vector_top_k": VECTOR_TOP_K,
+            "graph_top_k": GRAPH_TOP_K,
+            "hybrid_top_k": HYBRID_TOP_K,
+            "leaf_chunk_size": LEAF_CHUNK_SIZE,
+        },
+    }
+
+
+# ============================================================================
+# FILE UPLOAD
+# ============================================================================
+
+@app.post("/v1/files/ingest")
+async def ingest_file(
+    file: UploadFile = File(...),
+):
+
+    global ingestion_queue
+
+    if ingestion_queue is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Ingestion service is not ready.",
+        )
+
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="Filename is required.",
+        )
+
+    # ------------------------------------------------------------------------
+    # Safe filename
+    # ------------------------------------------------------------------------
+
+    original_filename = Path(
+        file.filename
+    ).name
+
+    extension = Path(
+        original_filename
+    ).suffix.lower()
+
+    allowed_extensions = {
+        ".json",
+        ".pdf",
+        ".txt",
+        ".md",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".html",
+        ".htm",
+    }
+
+    if extension not in allowed_extensions:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unsupported file type: "
+                f"{extension or 'unknown'}"
+            ),
+        )
+
+    # ------------------------------------------------------------------------
+    # Job ID / unique temporary filename
+    # ------------------------------------------------------------------------
+
+    job_id = str(
+        uuid.uuid4()
+    )
+
+    safe_filename = (
+        f"{job_id}{extension}"
+    )
+
+    file_path = (
+        DATA_DIR
+        / safe_filename
+    )
+
+    # ------------------------------------------------------------------------
+    # Save with size protection
+    # ------------------------------------------------------------------------
+
+    bytes_written = 0
+
+    try:
+
+        with open(
+            file_path,
+            "wb",
+        ) as buffer:
+
+            while True:
+
+                chunk = await file.read(
+                    1024 * 1024
+                )
+
+                if not chunk:
+                    break
+
+                bytes_written += len(chunk)
+
+                if bytes_written > MAX_UPLOAD_BYTES:
+
+                    buffer.close()
+
+                    file_path.unlink(
+                        missing_ok=True
+                    )
+
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"File exceeds "
+                            f"{MAX_UPLOAD_MB} MB limit."
+                        ),
+                    )
+
+                buffer.write(chunk)
+
+    finally:
+
+        await file.close()
+
+    # ------------------------------------------------------------------------
+    # Register job
+    # ------------------------------------------------------------------------
+
+    ingestion_jobs[job_id] = {
+        "job_id": job_id,
+        "filename": original_filename,
+        "status": "queued",
+        "created_at": time.time(),
+        "size_bytes": bytes_written,
+    }
+
+    # ------------------------------------------------------------------------
+    # Queue
+    # ------------------------------------------------------------------------
+
+    try:
+
+        ingestion_queue.put_nowait(
+            {
+                "job_id": job_id,
+                "file_path": str(file_path),
+            }
+        )
+
+    except asyncio.QueueFull:
+
+        ingestion_jobs[job_id]["status"] = (
+            "rejected"
+        )
+
+        file_path.unlink(
+            missing_ok=True
+        )
+
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Ingestion queue is full. "
+                "Try again shortly."
+            ),
+        )
+
+    return {
+        "status": "queued",
+        "job_id": job_id,
+        "filename": original_filename,
+        "size_bytes": bytes_written,
+        "message": (
+            "File accepted for hierarchical "
+            "vector + graph ingestion."
+        ),
+    }
+
+
+# ============================================================================
+# INGESTION STATUS
+# ============================================================================
+
+@app.get("/v1/files/ingest/{job_id}")
+async def ingestion_status(
+    job_id: str,
+):
+
+    job = ingestion_jobs.get(
+        job_id
+    )
+
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Ingestion job not found.",
+        )
+
+    return job
+
+
+# ============================================================================
+# MODELS
+# ============================================================================
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str = "graph-rag-gemma4"
+    messages: List[ChatMessage]
+    stream: Optional[bool] = True
+
+
+# ============================================================================
+# MODEL LIST
+# ============================================================================
+
+@app.get("/v1/models")
+def list_models():
+
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "graph-rag-gemma4",
+                "object": "model",
+                "created": int(time.time()),
+                "owned_by": "llamaindex",
+            }
+        ],
+    }
+
+
+# ============================================================================
+# CHAT
+# ============================================================================
+
+@app.post("/v1/chat/completions")
+async def chat_completions(
+    request: ChatCompletionRequest,
+):
+
+    global query_engine
+
+    # ------------------------------------------------------------------------
+    # Validate model
+    # ------------------------------------------------------------------------
+
+    if request.model != "graph-rag-gemma4":
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unknown model '{request.model}'. "
+                "Use 'graph-rag-gemma4'."
+            ),
+        )
+
+    # ------------------------------------------------------------------------
+    # Validate RAG state
+    # ------------------------------------------------------------------------
+
+    if query_engine is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": (
+                    "RAG engine is not ready."
+                ),
+                "status": rag_status,
+                "error": rag_error,
+            },
+        )
+
+    # ------------------------------------------------------------------------
+    # Validate messages
+    # ------------------------------------------------------------------------
+
+    if not request.messages:
+
+        raise HTTPException(
+            status_code=400,
+            detail="At least one message is required.",
+        )
+
+    user_messages = [
+        message
+        for message in request.messages
+        if message.content.strip()
+    ]
+
+    if not user_messages:
+
+        raise HTTPException(
+            status_code=400,
+            detail="No usable message content.",
+        )
+
+    user_query = (
+        user_messages[-1].content.strip()
+    )
+
+    # ------------------------------------------------------------------------
+    # Query
+    # ------------------------------------------------------------------------
+
+    async def event_generator():
+
+        request_id = (
+            f"chatcmpl-{uuid.uuid4().hex}"
+        )
+
+        created = int(
+            time.time()
+        )
+
+        try:
+
+            # Prevent too many simultaneous expensive Ollama queries.
+            async with query_semaphore:
+
+                response = await query_engine.aquery(
+                    user_query
+                )
+
+            full_text = str(
+                response
+            )
+
+            # --------------------------------------------------------------
+            # SSE output
+            #
+            # The current query engine generates the complete response first.
+            # We preserve OpenAI-compatible SSE framing here.
+            # --------------------------------------------------------------
+
+            if request.stream:
+
+                # Send a small initial chunk.
+                initial_payload = {
+                    "id": request_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": request.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+
+                yield (
+                    "data: "
+                    + json.dumps(
+                        initial_payload
+                    )
+                    + "\n\n"
+                )
+
+                # Emit by word so existing OpenAI-compatible frontends
+                # continue behaving as expected.
+                words = full_text.split()
+
+                for word in words:
+
+                    payload = {
+                        "id": request_id,
+                        "object": (
+                            "chat.completion.chunk"
+                        ),
+                        "created": created,
+                        "model": request.model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "content": (
+                                        word + " "
+                                    )
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+
+                    yield (
+                        "data: "
+                        + json.dumps(
+                            payload
+                        )
+                        + "\n\n"
+                    )
+
+                end_payload = {
+                    "id": request_id,
+                    "object": (
+                        "chat.completion.chunk"
+                    ),
+                    "created": created,
+                    "model": request.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+
+                yield (
+                    "data: "
+                    + json.dumps(
+                        end_payload
+                    )
+                    + "\n\n"
+                )
+
+                yield "data: [DONE]\n\n"
+
+            else:
+
+                # Non-streaming OpenAI-compatible response.
+                payload = {
+                    "id": request_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": request.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": full_text,
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+
+                yield (
+                    "data: "
+                    + json.dumps(
+                        payload
+                    )
+                    + "\n\n"
+                )
+
+        except Exception as exc:
+
+            print(
+                "Chat query failed:"
+            )
+
+            traceback.print_exc()
+
+            error_payload = {
+                "id": request_id,
+                "object": (
+                    "chat.completion.chunk"
+                ),
+                "created": created,
+                "model": request.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "content": (
+                                f"[error] {exc}"
+                            )
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+
+            yield (
+                "data: "
+                + json.dumps(
+                    error_payload
+                )
+                + "\n\n"
+            )
+
+            yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
