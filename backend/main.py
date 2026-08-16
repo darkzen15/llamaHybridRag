@@ -299,9 +299,7 @@ def _build_qa_prompt(system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> PromptTempla
         "{context_str}\n"
         "---------------------\n"
         f"{system_prompt}\n"
-        "Using this context when relevant, please answer the query thoroughly. \n"
-       "Please add additional information you think is specifically relevant to this. \n"
-       "Answer like you are a cybersecurity expert: {query_str}\n"
+        "Using this context when relevant, please answer the query thoroughly: {query_str}\n"
         f"{_ID_SAFETY_INSTRUCTION}\n"
         "Answer: "
     )
