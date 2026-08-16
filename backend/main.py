@@ -85,12 +85,26 @@ _storage_context: Optional[StorageContext] = None
 
 # --- LLM and Embedding Configuration ---
 
-# 1. Synthesis LLM (Qwen 14B)
+DEFAULT_CHAT_MODEL = "qwen2.5:14b"
+DEFAULT_TEMPERATURE = 0.8
+
+# Models allowed to be selected dynamically via the OpenAI-style `model`
+# field in a chat request. Kept as an explicit whitelist so an OpenWebUI
+# user can't point this server at an arbitrary Ollama model name (typos,
+# unpulled models, or something never intended to be exposed here).
+ALLOWED_CHAT_MODELS = {
+    "qwen2.5:14b",
+    "qwen2.5:7b",
+    "llama3.1:8b",
+    "mistral-nemo:12b",
+}
+
+# 1. Synthesis LLM (Qwen 14B) - default/startup instance
 chat_llm = Ollama(
-    model="qwen2.5:14b",
+    model=DEFAULT_CHAT_MODEL,
     base_url=OLLAMA_HOST,
     request_timeout=300.0,
-    temperature=0.8,
+    temperature=DEFAULT_TEMPERATURE,
     additional_kwargs={
         "num_ctx": 8192,
         "num_batch": 2048,
@@ -98,6 +112,40 @@ chat_llm = Ollama(
         "system": "You are a helpful, brilliant, and expressive AI engineering collaborator. Provide thorough, detailed, and conversational answers without being overly rigid or terse.",
     },
 )
+
+# Cache of Ollama LLM clients keyed by (model name, temperature), so we
+# don't build a new client object on every single chat request. Cheap
+# (no network I/O at construction time), but no reason to churn objects
+# unnecessarily.
+_llm_cache = {(DEFAULT_CHAT_MODEL, DEFAULT_TEMPERATURE): chat_llm}
+
+def get_chat_llm(model_name: Optional[str], temperature: Optional[float] = None) -> Ollama:
+    """Returns the (cached) Ollama LLM for the given model name and
+    temperature, falling back to defaults for either if not given or out
+    of range (model not in the allowed set — e.g. the placeholder
+    'graph-rag-qwen' from /v1/models, or an OpenWebUI selection outside
+    our whitelist; temperature outside Ollama's valid 0.0-2.0 range)."""
+    if model_name not in ALLOWED_CHAT_MODELS:
+        model_name = DEFAULT_CHAT_MODEL
+
+    if temperature is None or not (0.0 <= temperature <= 2.0):
+        temperature = DEFAULT_TEMPERATURE
+
+    cache_key = (model_name, temperature)
+    if cache_key not in _llm_cache:
+        _llm_cache[cache_key] = Ollama(
+            model=model_name,
+            base_url=OLLAMA_HOST,
+            request_timeout=300.0,
+            temperature=temperature,
+            additional_kwargs={
+                "num_ctx": 8192,
+                "num_batch": 2048,
+                "top_p": 0.95,
+                "system": "You are a helpful, brilliant, and expressive AI engineering collaborator. Provide thorough, detailed, and conversational answers without being overly rigid or terse.",
+            },
+        )
+    return _llm_cache[model_name]
 
 # 2. Embedding Model (Nomic Embed) for LlamaIndex/Qdrant
 embed_model = OllamaEmbedding(
@@ -230,7 +278,44 @@ class FastKeywordPGRetriever(CustomPGRetriever):
     async def acustom_retrieve(self, query_str: str) -> CUSTOM_RETRIEVE_TYPE:
         return await asyncio.to_thread(self.custom_retrieve, query_str)
 
-def build_query_engine():
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a cybersecurity expert and threat intelligence analyst."
+)
+
+_ID_SAFETY_INSTRUCTION = (
+    "Answer in natural language only. Do not include record IDs, GUIDs, "
+    "hashes, or other internal identifiers in your answer — refer to "
+    "records by their name or type instead."
+)
+
+def _build_qa_prompt(system_prompt: str = DEFAULT_SYSTEM_PROMPT) -> PromptTemplate:
+    """Builds the RAG text_qa_template, embedding the given system/persona
+    text (e.g. from an OpenWebUI request) into the instruction. The
+    anti-ID-leak instruction is always appended regardless of what the
+    caller supplies, so it can't be dropped by a custom system prompt."""
+    return PromptTemplate(
+        "Optional background context from database records:\n"
+        "---------------------\n"
+        "{context_str}\n"
+        "---------------------\n"
+        f"{system_prompt}\n"
+        "Using this context when relevant, please answer the query thoroughly. \n"
+       "Please add additional information you think is specifically relevant to this. \n"
+       "Answer like you are a cybersecurity expert: {query_str}\n"
+        f"{_ID_SAFETY_INSTRUCTION}\n"
+        "Answer: "
+    )
+
+_hybrid_retriever: Optional[QueryFusionRetriever] = None
+
+def get_hybrid_retriever() -> QueryFusionRetriever:
+    """Returns the app's single cached hybrid (vector + graph) retriever,
+    building it on first use. Cheap to reuse across requests since it just
+    wraps already-open Qdrant/Neo4j connections."""
+    global _hybrid_retriever
+    if _hybrid_retriever is not None:
+        return _hybrid_retriever
+
     storage_context = get_storage_context()
 
     vector_store = storage_context.vector_store
@@ -243,33 +328,35 @@ def build_query_engine():
         ]
     )
 
-    hybrid_retriever = QueryFusionRetriever(
+    _hybrid_retriever = QueryFusionRetriever(
         retrievers=[vector_retriever, kg_retriever],
         similarity_top_k=4,
         num_queries=1,
         mode="simple",
         use_async=True,
     )
+    return _hybrid_retriever
 
-    custom_qa_prompt = PromptTemplate(
-        "Optional background context from database records:\n"
-        "---------------------\n"
-        "{context_str}\n"
-        "---------------------\n"
-        "Using this context when relevant, please answer the query thoroughly like you are a cybersecurity expert and threat intelligence analyst: {query_str}\n"
-        "At the end of your answer, list the specific record names, IDs, or source types from the context above that you used.\n"
-        "Answer: "
-    )
-
+def build_query_engine(
+    llm: Optional[Ollama] = None,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+) -> RetrieverQueryEngine:
+    """Builds a query engine for one request (or startup) from the cached
+    retriever, with the given LLM and system prompt. Cheap: no new network
+    connections, just wires together already-built pieces."""
     return RetrieverQueryEngine.from_args(
-        retriever=hybrid_retriever,
-        llm=chat_llm,
-        text_qa_template=custom_qa_prompt,
+        retriever=get_hybrid_retriever(),
+        llm=llm or chat_llm,
+        text_qa_template=_build_qa_prompt(system_prompt),
         streaming=True,
         use_async=True,
     )
 
 def initialize_rag():
+    """Startup/health-check hook: builds the retriever (and its underlying
+    Qdrant/Neo4j/Mongo connections) once and confirms the default query
+    engine can be constructed. Per-request engines in chat_completions()
+    reuse the same cached retriever via build_query_engine()."""
     global query_engine
     query_engine = build_query_engine()
 
@@ -289,8 +376,15 @@ def load_json_records_stream(file_path: str) -> List[Document]:
         if not isinstance(r, dict):
             continue
 
+        # id/guid/hash-style fields are kept in metadata (below) for lookups,
+        # but excluded from the text body so they never end up inside
+        # context_str and get echoed back by the LLM.
+        _ID_LIKE_KEYS = {"id", "guid", "hash", "sha1", "sha256", "md5", "uuid"}
+
         text_lines = []
         for key, value in r.items():
+            if key.lower() in _ID_LIKE_KEYS:
+                continue
             if isinstance(value, list):
                 value = ", ".join(str(v) for v in value)
             elif isinstance(value, dict):
@@ -387,7 +481,7 @@ def ingest_json_batched_to_neo4j(documents: List[Document], graph_store: Neo4jPr
 
 def ingest_unstructured_via_neo4j_graphrag(file_path: str, graph_store: Neo4jPropertyGraphStore):
     logger.info(f"Ingesting unstructured text using native neo4j-graphrag SimpleKGPipeline...")
-    
+
     # Instantiate native wrappers required by SimpleKGPipeline
     # NOTE: neo4j_graphrag's OllamaLLM/OllamaEmbeddings forward **kwargs
     # straight to the official `ollama` client, which expects `host=`, not
@@ -412,7 +506,7 @@ def ingest_unstructured_via_neo4j_graphrag(file_path: str, graph_store: Neo4jPro
         relations=rel_types,
         from_file=True,
     )
-    
+
     # SimpleKGPipeline only exposes an async run_async(), no sync run().
     # This function runs inside a worker thread (via asyncio.to_thread in
     # process_file_background), so there's no event loop already running
@@ -434,7 +528,7 @@ def process_file_background(file_path: str):
         if not documents:
             logger.warning(f"[{file_path}] No valid text content found. Aborting ingestion.")
             return
-            
+
         logger.info(f"[{file_path}] Loaded {len(documents)} document(s) in {time.time() - t_start:.1f}s")
 
         storage_context = get_storage_context()
@@ -447,7 +541,7 @@ def process_file_background(file_path: str):
             logger.info(f"[{file_path}] Starting hierarchical node parsing...")
             all_nodes = hierarchical_parser.get_nodes_from_documents(documents)
             leaf_nodes = get_leaf_nodes(all_nodes)
-            
+
             logger.info(f"[{file_path}] Storing {len(all_nodes)} total nodes in MongoDB docstore...")
             for i in range(0, len(all_nodes), 1000):
                 storage_context.docstore.add_documents(all_nodes[i:i + 1000])
@@ -460,13 +554,13 @@ def process_file_background(file_path: str):
         vector_index = VectorStoreIndex.from_vector_store(
             vector_store=storage_context.vector_store,
         )
-        
+
         batch_size = 500
         total_qdrant_batches = (len(leaf_nodes) + batch_size - 1) // batch_size
         for i in range(0, len(leaf_nodes), batch_size):
             vector_index.insert_nodes(leaf_nodes[i:i + batch_size])
             logger.info(f"[{file_path}] Qdrant: Embedded and inserted batch {(i // batch_size) + 1}/{total_qdrant_batches}")
-            
+
         logger.info(f"[{file_path}] Embedded all nodes into Qdrant in {time.time() - t0:.1f}s")
 
         # Step D: Knowledge Graph Ingestion
@@ -484,7 +578,7 @@ def process_file_background(file_path: str):
                     logger.error(f"[{file_path}] Knowledge Graph extraction failed: {kg_err}", exc_info=True)
         else:
              logger.info(f"[{file_path}] Skipping Knowledge Graph Extraction (ENABLE_KG_EXTRACTION=False).")
-             
+
         logger.info(f"[{file_path}] Re-initializing RAG Engine with new data...")
         initialize_rag()
         logger.info(f"[{file_path}] Ingestion workflow fully completed successfully!")
@@ -543,6 +637,7 @@ class ChatCompletionRequest(BaseModel):
     model: str = "graph-rag-qwen"
     messages: List[ChatMessage]
     stream: Optional[bool] = True
+    temperature: Optional[float] = None
 
 def _sse_chunk(model: str, content: Optional[str] = None, finish_reason: Optional[str] = None) -> str:
     """Builds one OpenAI-style SSE `data: {...}\\n\\n` chunk."""
@@ -570,11 +665,12 @@ def list_models():
         "object": "list",
         "data": [
             {
-                "id": "graph-rag-qwen",
+                "id": model_name,
                 "object": "model",
                 "created": int(time.time()),
                 "owned_by": "llamaindex",
             }
+            for model_name in sorted(ALLOWED_CHAT_MODELS)
         ],
     }
 
@@ -586,9 +682,20 @@ async def chat_completions(request: ChatCompletionRequest):
 
     user_query = request.messages[-1].content
 
+    # OpenWebUI sends the user's configured system prompt as a role="system"
+    # message (usually first in the list), and the selected chat model in
+    # `request.model`. Build a fresh, request-scoped query engine from these
+    # rather than mutating the shared global one, so concurrent requests
+    # with different models/personas can't race each other.
+    system_messages = [m.content for m in request.messages if m.role == "system"]
+    system_prompt = system_messages[-1] if system_messages else DEFAULT_SYSTEM_PROMPT
+
+    llm = get_chat_llm(request.model, request.temperature)
+    request_query_engine = build_query_engine(llm=llm, system_prompt=system_prompt)
+
     async def event_generator():
         try:
-            streaming_response = await query_engine.aquery(user_query)
+            streaming_response = await request_query_engine.aquery(user_query)
             token_iter = (
                 streaming_response.async_response_gen()
                 if hasattr(streaming_response, "async_response_gen")
