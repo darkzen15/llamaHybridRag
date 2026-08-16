@@ -16,22 +16,31 @@ if "ingested_items" not in st.session_state:
 
 
 # --- Helper Functions ---
+@st.cache_data(ttl=5, show_spinner=False)
 def check_api_health():
-    """Checks if FastAPI llama-backend is reachable."""
+    """Checks if FastAPI llama-backend is reachable (cached briefly to avoid
+    hitting the backend on every Streamlit rerun, which happens on every
+    widget interaction)."""
     try:
         res = requests.get(f"{BACKEND_URL}/v1/models", timeout=3)
         return res.status_code == 200
-    except Exception:
+    except requests.exceptions.RequestException:
         return False
 
 
 def ingest_file_to_backend(uploaded_file):
     """Sends uploaded file to FastAPI /v1/files/ingest endpoint."""
-    files = {"file": (uploaded_file.name, uploaded_file.getvalue())}
+    files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
     try:
-        response = requests.post(f"{BACKEND_URL}/v1/files/ingest", files=files)
-        return response.status_code == 200, response.json()
-    except Exception as e:
+        response = requests.post(
+            f"{BACKEND_URL}/v1/files/ingest", files=files, timeout=60
+        )
+        try:
+            body = response.json()
+        except ValueError:
+            body = {"detail": f"Non-JSON response (HTTP {response.status_code}): {response.text[:200]}"}
+        return response.status_code == 200, body
+    except requests.exceptions.RequestException as e:
         return False, {"detail": str(e)}
 
 
@@ -44,6 +53,7 @@ if is_api_online:
 else:
     st.sidebar.error("🔴 API Offline (`llama-backend`)")
     if st.sidebar.button("Retry Connection"):
+        check_api_health.clear()
         st.rerun()
 
 st.sidebar.markdown("---")
@@ -81,7 +91,8 @@ if uploaded_file is not None:
                 )
                 st.toast(f"Ingestion started for {uploaded_file.name}", icon="🚀")
 
-                # Store in Session State history
+                # Store in Session State history (capped to the most recent
+                # 50 so a long-running session doesn't grow this unbounded)
                 st.session_state.ingested_items.insert(
                     0,
                     {
@@ -91,6 +102,7 @@ if uploaded_file is not None:
                         "status": "Queued (Background Processing)",
                     },
                 )
+                st.session_state.ingested_items = st.session_state.ingested_items[:50]
             else:
                 status.update(
                     label=f"❌ Ingestion failed for `{uploaded_file.name}`",
@@ -102,7 +114,7 @@ if uploaded_file is not None:
 
 # --- Recently Ingested List ---
 st.markdown("---")
-st.headline = st.subheader("📋 Recently Ingested Items (This Session)")
+st.subheader("📋 Recently Ingested Items (This Session)")
 
 if not st.session_state.ingested_items:
     st.write("_No items ingested in this session yet._")

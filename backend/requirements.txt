@@ -15,7 +15,8 @@ llama-index-readers-file==0.5.6
 # --- MongoDB / LlamaIndex Storage ---
 llama-index-storage-docstore-mongodb==0.4.1
 llama-index-storage-kvstore-mongodb==0.4.1
-
+neo4j
+neo4j-graphrag[openai]
 ijson
 
 # --- File Format Engines ---

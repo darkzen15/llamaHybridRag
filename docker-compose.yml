@@ -40,7 +40,7 @@ services:
 
   # --- 3. Neo4j Knowledge Graph Database ---
   neo4j:
-    image: neo4j:5.20-community
+    image: neo4j:5.26
     container_name: neo4j-db
     ports:
       - "7474:7474"

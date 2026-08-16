@@ -4,43 +4,49 @@ import time
 import json
 import shutil
 import asyncio
+import logging
 from typing import List, Optional
+
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from typing import Literal
 
 from qdrant_client import QdrantClient, AsyncQdrantClient
+from qdrant_client.http.models import VectorParams, Distance
 
 from llama_index.core import (
     Settings,
     SimpleDirectoryReader,
     StorageContext,
     VectorStoreIndex,
-    PropertyGraphIndex,
     Document,
     PromptTemplate
 )
 from llama_index.core.schema import NodeWithScore, TextNode
 from llama_index.core.node_parser import HierarchicalNodeParser, get_leaf_nodes
 from llama_index.core.query_engine import RetrieverQueryEngine
-from llama_index.core.retrievers import QueryFusionRetriever, AutoMergingRetriever
-from llama_index.core.indices.property_graph import (
-    PGRetriever,
-    CustomPGRetriever,
-    CUSTOM_RETRIEVE_TYPE,
-)
+from llama_index.core.retrievers import QueryFusionRetriever
+from llama_index.core.indices.property_graph import CustomPGRetriever, CUSTOM_RETRIEVE_TYPE, PGRetriever
 
 from llama_index.vector_stores.qdrant import QdrantVectorStore
 from llama_index.graph_stores.neo4j import Neo4jPropertyGraphStore
-from qdrant_client import QdrantClient
-from qdrant_client.http.models import VectorParams, Distance
-
 from llama_index.embeddings.ollama import OllamaEmbedding
 from llama_index.llms.ollama import Ollama
 from llama_index.storage.docstore.mongodb import MongoDocumentStore
-from llama_index.core.indices.property_graph import SchemaLLMPathExtractor
+
+# --- Native Neo4j GraphRAG Imports for PDF/Unstructured Pipeline ---
+from neo4j_graphrag.llm import OllamaLLM
+from neo4j_graphrag.embeddings import OllamaEmbeddings
+from neo4j_graphrag.experimental.pipeline.kg_builder import SimpleKGPipeline
+
+# --- Logging Configuration ---
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+logger = logging.getLogger("RAG_Ingestion")
 
 app = FastAPI(title="Hybrid Graph + Vector RAG Server")
 
@@ -64,36 +70,36 @@ ENABLE_KG_EXTRACTION = os.getenv("ENABLE_KG_EXTRACTION", "true").lower() == "tru
 EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "20"))
 
 FULLTEXT_INDEX_NAME = "entity_property_fts"
+QDRANT_COLLECTION_NAME = "graph_rag_vectors"
+QDRANT_VECTOR_SIZE = 768
 
 query_engine = None
 
+# Cached connections, built once and reused for the app's lifetime instead of
+# reconnecting on every call to get_storage_context() (which previously
+# happened after every single file ingest via initialize_rag()). Reusing a
+# single client/driver instance is also the documented best practice for
+# qdrant-client, the neo4j driver, and pymongo.
+_neo4j_graph_store: Optional[Neo4jPropertyGraphStore] = None
+_storage_context: Optional[StorageContext] = None
 
 # --- LLM and Embedding Configuration ---
 
-# 1. Synthesis LLM (Gemma 4) - Tuned for expressive, natural, and expansive responses
+# 1. Synthesis LLM (Qwen 14B)
 chat_llm = Ollama(
-    model="gemma4:12b",
+    model="qwen2.5:14b",
     base_url=OLLAMA_HOST,
     request_timeout=300.0,
-    temperature=0.8,  # Higher temperature for less stifled, more natural writing
+    temperature=0.8,
     additional_kwargs={
         "num_ctx": 8192,
         "num_batch": 2048,
-        "top_p": 0.95,  # Broader token sampling for creativity
+        "top_p": 0.95,
         "system": "You are a helpful, brilliant, and expressive AI engineering collaborator. Provide thorough, detailed, and conversational answers without being overly rigid or terse.",
     },
 )
 
-# 2. Dedicated Graph Extraction LLM (Qwen 3 14B)
-kg_extraction_llm = Ollama(
-    model="qwen3:14b",
-    base_url=OLLAMA_HOST,
-    request_timeout=300.0,
-    json_mode=True,
-    additional_kwargs={"num_ctx": 8192, "num_batch": 4096, "think": False},
-)
-
-# 3. Embedding Model (Nomic Embed)
+# 2. Embedding Model (Nomic Embed) for LlamaIndex/Qdrant
 embed_model = OllamaEmbedding(
     model_name="nomic-embed-text",
     base_url=OLLAMA_HOST,
@@ -104,78 +110,69 @@ embed_model = OllamaEmbedding(
 Settings.llm = chat_llm
 Settings.embed_model = embed_model
 
-# --- Schema-Guided LLM Extractor for Unstructured Files ---
-allowed_entities = Literal["PERSON", "ORGANIZATION", "TECHNOLOGY", "LOCATION", "EVENT", "DOCUMENT"]
-allowed_relations = Literal["TARGETED", "DEVELOPED", "LOCATED_IN", "PART_OF", "MENTIONS"]
-
-schema_kg_extractor = SchemaLLMPathExtractor(
-    llm=kg_extraction_llm,
-    possible_entities=allowed_entities,
-    possible_relations=allowed_relations,
-    strict=True,
-)
+# --- Schema Definition for Graph Extraction ---
+node_labels = ["PERSON", "ORGANIZATION", "TECHNOLOGY", "LOCATION", "EVENT", "DOCUMENT"]
+rel_types = ["TARGETED", "DEVELOPED", "LOCATED_IN", "PART_OF", "MENTIONS"]
 
 # --- Hierarchical Node Parser ---
 hierarchical_parser = HierarchicalNodeParser.from_defaults(
     chunk_sizes=[8192, 2048, 512]
 )
 
+def _get_neo4j_graph_store() -> Neo4jPropertyGraphStore:
+    """Returns the app's single cached Neo4j driver/graph-store, creating it on first use."""
+    global _neo4j_graph_store
+    if _neo4j_graph_store is None:
+        _neo4j_graph_store = Neo4jPropertyGraphStore(
+            username=NEO4J_USER,
+            password=NEO4J_PASSWORD,
+            url=NEO4J_URL,
+        )
+    return _neo4j_graph_store
 
-def get_root_nodes_safe(all_nodes):
-    """Return only top-level (root) nodes from hierarchical parse."""
-    try:
-        from llama_index.core.node_parser import get_root_nodes
-        return get_root_nodes(all_nodes)
-    except ImportError:
-        return [n for n in all_nodes if n.parent_node is None]
+def get_storage_context() -> StorageContext:
+    """Returns the app's single cached StorageContext (Qdrant + Neo4j + MongoDB),
+    building the underlying connections on first use."""
+    global _storage_context
+    if _storage_context is not None:
+        return _storage_context
 
-
-def get_storage_context():
-    """Initializes synchronous and asynchronous connections to Qdrant, Neo4j, and MongoDB."""
     qdrant_client = QdrantClient(url=QDRANT_URL)
-    async_qdrant_client = AsyncQdrantClient(url=QDRANT_URL)  # <--- Initialize async client
-    collection_name = "graph_rag_vectors"
+    async_qdrant_client = AsyncQdrantClient(url=QDRANT_URL)
 
-    if qdrant_client.collection_exists(collection_name):
-        info = qdrant_client.get_collection(collection_name)
-        if info.config.params.vectors.size != 768:
+    if qdrant_client.collection_exists(QDRANT_COLLECTION_NAME):
+        info = qdrant_client.get_collection(QDRANT_COLLECTION_NAME)
+        if info.config.params.vectors.size != QDRANT_VECTOR_SIZE:
             qdrant_client.recreate_collection(
-                collection_name=collection_name,
-                vectors_config=VectorParams(size=768, distance=Distance.COSINE),
+                collection_name=QDRANT_COLLECTION_NAME,
+                vectors_config=VectorParams(size=QDRANT_VECTOR_SIZE, distance=Distance.COSINE),
             )
     else:
         qdrant_client.create_collection(
-            collection_name=collection_name,
-            vectors_config=VectorParams(size=768, distance=Distance.COSINE),
+            collection_name=QDRANT_COLLECTION_NAME,
+            vectors_config=VectorParams(size=QDRANT_VECTOR_SIZE, distance=Distance.COSINE),
         )
 
-    # Pass both client and aclient to QdrantVectorStore
     vector_store = QdrantVectorStore(
         client=qdrant_client,
         aclient=async_qdrant_client,
-        collection_name=collection_name
+        collection_name=QDRANT_COLLECTION_NAME,
     )
 
-    graph_store = Neo4jPropertyGraphStore(
-        username=NEO4J_USER,
-        password=NEO4J_PASSWORD,
-        url=NEO4J_URL,
-    )
     docstore = MongoDocumentStore.from_uri(
         uri=MONGO_URI,
         db_name="graph_rag_db",
         namespace="docstore",
     )
 
-    return StorageContext.from_defaults(
+    _storage_context = StorageContext.from_defaults(
         vector_store=vector_store,
-        graph_store=graph_store,
+        graph_store=_get_neo4j_graph_store(),
         docstore=docstore,
     )
-
+    return _storage_context
 
 # --- Fast, LLM-free retriever over the Entity/Property graph ---
-
 _STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "of", "to", "in", "on",
     "for", "and", "or", "what", "who", "which", "how", "does", "did", "do",
@@ -183,22 +180,7 @@ _STOPWORDS = {
 }
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]+")
 
-
 class FastKeywordPGRetriever(CustomPGRetriever):
-    """
-    Zero-LLM full-text retriever over the Entity/Property graph built by
-    ingest_json_batched_to_neo4j().
-
-    This replaces PropertyGraphIndex's default sub-retriever. With
-    embed_kg_nodes=False and no explicit sub_retrievers, LlamaIndex falls
-    back to LLMSynonymRetriever, which calls Settings.llm (the same heavy
-    chat model used for the final answer) to brainstorm synonyms *before*
-    the graph is even touched. That's a full extra sequential Ollama call
-    on every single query - it was almost certainly the biggest chunk of
-    "slow retrieval". This retriever does a plain Neo4j full-text keyword
-    lookup instead: no LLM round trip, just a Cypher call.
-    """
-
     def init(self, similarity_top_k: int = 2, **kwargs) -> None:
         self.similarity_top_k = similarity_top_k
         self._driver = self.graph_store._driver
@@ -242,33 +224,25 @@ class FastKeywordPGRetriever(CustomPGRetriever):
         try:
             return self._run(query_str)
         except Exception as e:
-            # Don't let a graph-side hiccup (e.g. index not ready yet) take
-            # down the whole hybrid query - just fall back to vector-only.
-            print(f"FastKeywordPGRetriever error (returning no graph context): {e}")
+            logger.error(f"FastKeywordPGRetriever error (returning no graph context): {e}")
             return []
 
     async def acustom_retrieve(self, query_str: str) -> CUSTOM_RETRIEVE_TYPE:
         return await asyncio.to_thread(self.custom_retrieve, query_str)
 
-
 def build_query_engine():
-    """Builds an optimized Hybrid Query Engine that streams tokens as they're
-    generated and skips the LLM synonym-expansion hop on the graph side."""
     storage_context = get_storage_context()
 
-    # 1. Fast Vector Retriever (Qdrant)
     vector_store = storage_context.vector_store
     vector_index = VectorStoreIndex.from_vector_store(vector_store=vector_store)
     vector_retriever = vector_index.as_retriever(similarity_top_k=4)
 
-    # 2. Fast Graph Retriever (Neo4j) - full-text keyword lookup, no LLM call
     kg_retriever = PGRetriever(
         sub_retrievers=[
             FastKeywordPGRetriever(storage_context.graph_store, similarity_top_k=2)
         ]
     )
 
-    # 3. Hybrid Fusion
     hybrid_retriever = QueryFusionRetriever(
         retrievers=[vector_retriever, kg_retriever],
         similarity_top_k=4,
@@ -277,13 +251,13 @@ def build_query_engine():
         use_async=True,
     )
 
-    # Custom Prompt that encourages generalization and blending internal knowledge
     custom_qa_prompt = PromptTemplate(
-        "We have provided some optional background context from our database below:\n"
+        "Optional background context from database records:\n"
         "---------------------\n"
         "{context_str}\n"
         "---------------------\n"
-        "Using this context when relevant, but primarily relying on your vast general knowledge, reasoning, and training data, please answer the following question thoroughly and conversationally: {query_str}\n"
+        "Using this context when relevant, please answer the query thoroughly like you are a cybersecurity expert and threat intelligence analyst: {query_str}\n"
+        "At the end of your answer, list the specific record names, IDs, or source types from the context above that you used.\n"
         "Answer: "
     )
 
@@ -295,14 +269,11 @@ def build_query_engine():
         use_async=True,
     )
 
-
 def initialize_rag():
     global query_engine
     query_engine = build_query_engine()
 
-
 def load_json_records_stream(file_path: str) -> List[Document]:
-    """Safely loads massive STIX or JSON files using standard UTF-8 text parsing."""
     with open(file_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -341,39 +312,28 @@ def load_json_records_stream(file_path: str) -> List[Document]:
         )
     return documents
 
-
 _REL_TYPE_SAFE_RE = re.compile(r"[^A-Z0-9_]")
 
-
 def _sanitize_rel_type(key: str) -> str:
-    """Turn a JSON field name into a clean, stable Neo4j relationship type,
-    e.g. 'target country' -> 'HAS_TARGET_COUNTRY'. Note: with dynamic
-    relationship types the value is passed as a parameter, not spliced into
-    the query text, so this is about naming hygiene, not injection safety."""
     rel = f"HAS_{key.upper().replace(' ', '_')}"
     rel = _REL_TYPE_SAFE_RE.sub("_", rel).strip("_")
     if not rel or not rel[0].isalpha():
         rel = f"REL_{rel}" if rel else "REL_UNKNOWN"
     return rel[:100]
 
-
 def ingest_json_batched_to_neo4j(documents: List[Document], graph_store: Neo4jPropertyGraphStore):
-    """
-    Robust, high-performance batched Cypher ingestion that gives every edge
-    its own real Neo4j relationship type (e.g. HAS_COUNTRY, HAS_SEVERITY)
-    instead of a single generic RELATED_TO with the real type buried in a
-    property. Uses Neo4j's dynamic relationship-type syntax `:$(expr)`,
-    which needs Neo4j 5.20+ / 2025.x (Cypher 25).
-
-    If you're on an older Neo4j without dynamic types, swap the MERGE line
-    for the APOC equivalent (requires the APOC plugin):
-        WITH i, p, row
-        CALL apoc.merge.relationship(i, row.rel_type, {}, {}, p, {}) YIELD rel
-        RETURN count(*)
-    """
+    logger.info("Starting JSON batch ingestion to Neo4j...")
     driver = graph_store._driver
 
-    payload = []
+    # Neo4j does not allow relationship types to be passed as query parameters
+    # (":$(row.rel_type)" is not valid Cypher) - relationship types must be
+    # literal identifiers in the query string. Since rel_type is already
+    # sanitized to a safe [A-Z0-9_] identifier by _sanitize_rel_type, group
+    # rows by rel_type up front so the type can be inlined per group's query
+    # text below - built directly in one pass rather than a flat list that
+    # then gets regrouped.
+    by_rel_type = {}
+    total_rows = 0
     for doc in documents:
         record = doc.metadata.get("raw_json", {})
         if not record:
@@ -390,28 +350,78 @@ def ingest_json_batched_to_neo4j(documents: List[Document], graph_store: Neo4jPr
 
             for item in items:
                 if item:
-                    payload.append({
+                    by_rel_type.setdefault(rel_type, []).append({
                         "main_name": name,
                         "node_type": node_type,
                         "rel_type": rel_type,
                         "prop_key": k,
                         "prop_val": str(item)[:300],
                     })
+                    total_rows += 1
 
     chunk_size = 500
+    total_chunks = sum(
+        (len(rows) + chunk_size - 1) // chunk_size for rows in by_rel_type.values()
+    )
+    logger.info(
+        f"Prepared {total_rows} relationships/properties across "
+        f"{len(by_rel_type)} relationship types in {total_chunks} batches."
+    )
+
+    batch_num = 0
     with driver.session() as session:
-        for i in range(0, len(payload), chunk_size):
-            chunk = payload[i:i + chunk_size]
+        for rel_type, rows in by_rel_type.items():
             query = (
                 "UNWIND $batch as row "
                 "MERGE (i:Entity {name: row.main_name, type: row.node_type}) "
                 "MERGE (p:Property {value: row.prop_val, key: row.prop_key}) "
-                "MERGE (i)-[r:$(row.rel_type)]->(p)"
+                f"MERGE (i)-[r:{rel_type}]->(p)"
             )
-            session.run(query, batch=chunk)
+            for i in range(0, len(rows), chunk_size):
+                chunk = rows[i:i + chunk_size]
+                session.run(query, batch=chunk)
+                batch_num += 1
+                logger.info(f"Neo4j Ingestion: Processed batch {batch_num}/{total_chunks} ({len(chunk)} records, type={rel_type})")
 
+    logger.info("Finished batched Neo4j ingestion.")
+
+def ingest_unstructured_via_neo4j_graphrag(file_path: str, graph_store: Neo4jPropertyGraphStore):
+    logger.info(f"Ingesting unstructured text using native neo4j-graphrag SimpleKGPipeline...")
+    
+    # Instantiate native wrappers required by SimpleKGPipeline
+    # NOTE: neo4j_graphrag's OllamaLLM/OllamaEmbeddings forward **kwargs
+    # straight to the official `ollama` client, which expects `host=`, not
+    # `base_url=` (that's a llama_index-specific kwarg). Passing base_url
+    # here collides with the base_url ollama.Client builds internally and
+    # raises "got multiple values for keyword argument 'base_url'".
+    native_llm = OllamaLLM(
+        model_name="qwen2.5:14b",
+        host=OLLAMA_HOST,
+        model_params={"temperature": 0.1, "num_ctx": 8192}
+    )
+    native_embedder = OllamaEmbeddings(
+        model="nomic-embed-text",
+        host=OLLAMA_HOST
+    )
+
+    pipeline = SimpleKGPipeline(
+        llm=native_llm,
+        driver=graph_store._driver,
+        embedder=native_embedder,
+        entities=node_labels,
+        relations=rel_types,
+        from_file=True,
+    )
+    
+    # SimpleKGPipeline only exposes an async run_async(), no sync run().
+    # This function runs inside a worker thread (via asyncio.to_thread in
+    # process_file_background), so there's no event loop already running
+    # here - asyncio.run() is safe and creates one for this call.
+    result = asyncio.run(pipeline.run_async(file_path=file_path))
+    logger.info(f"SimpleKGPipeline execution complete for {file_path}: {result}")
 
 def process_file_background(file_path: str):
+    logger.info(f"[{file_path}] Starting background ingestion process...")
     t_start = time.time()
     try:
         is_json = file_path.endswith(".json")
@@ -422,98 +432,95 @@ def process_file_background(file_path: str):
             documents = reader.load_data()
 
         if not documents:
-            print(f"Warning: No valid text content found in {file_path}")
+            logger.warning(f"[{file_path}] No valid text content found. Aborting ingestion.")
             return
-        print(f"[{file_path}] loaded {len(documents)} document(s) in {time.time() - t_start:.1f}s")
+            
+        logger.info(f"[{file_path}] Loaded {len(documents)} document(s) in {time.time() - t_start:.1f}s")
 
         storage_context = get_storage_context()
         t0 = time.time()
 
         if is_json:
             leaf_nodes = documents
-            print(f"[{file_path}] Bypassed text chunking for JSON bundle: {len(leaf_nodes)} nodes ready.")
+            logger.info(f"[{file_path}] Bypassed text chunking for JSON bundle: {len(leaf_nodes)} nodes ready.")
         else:
+            logger.info(f"[{file_path}] Starting hierarchical node parsing...")
             all_nodes = hierarchical_parser.get_nodes_from_documents(documents)
             leaf_nodes = get_leaf_nodes(all_nodes)
+            
+            logger.info(f"[{file_path}] Storing {len(all_nodes)} total nodes in MongoDB docstore...")
             for i in range(0, len(all_nodes), 1000):
                 storage_context.docstore.add_documents(all_nodes[i:i + 1000])
 
-        print(f"[{file_path}] Node preparation complete in {time.time() - t0:.1f}s")
+        logger.info(f"[{file_path}] Node preparation complete in {time.time() - t0:.1f}s")
 
-        # Step C: Qdrant Vector embedding (batched in chunks of 500)
+        # Step C: Qdrant Vector embedding
         t0 = time.time()
+        logger.info(f"[{file_path}] Starting Qdrant vector embedding for {len(leaf_nodes)} leaf nodes...")
         vector_index = VectorStoreIndex.from_vector_store(
             vector_store=storage_context.vector_store,
-            storage_context=storage_context,
         )
-        for i in range(0, len(leaf_nodes), 500):
-            vector_index.insert_nodes(leaf_nodes[i:i + 500])
-        print(f"[{file_path}] embedded {len(leaf_nodes)} nodes into Qdrant in {time.time() - t0:.1f}s")
+        
+        batch_size = 500
+        total_qdrant_batches = (len(leaf_nodes) + batch_size - 1) // batch_size
+        for i in range(0, len(leaf_nodes), batch_size):
+            vector_index.insert_nodes(leaf_nodes[i:i + batch_size])
+            logger.info(f"[{file_path}] Qdrant: Embedded and inserted batch {(i // batch_size) + 1}/{total_qdrant_batches}")
+            
+        logger.info(f"[{file_path}] Embedded all nodes into Qdrant in {time.time() - t0:.1f}s")
 
         # Step D: Knowledge Graph Ingestion
         if ENABLE_KG_EXTRACTION:
             t0 = time.time()
+            logger.info(f"[{file_path}] Starting Knowledge Graph Extraction (ENABLE_KG_EXTRACTION=True)...")
             if is_json:
                 ingest_json_batched_to_neo4j(documents, storage_context.graph_store)
-                print(f"[{file_path}] Batched Neo4j JSON Graph built in {time.time() - t0:.1f}s")
+                logger.info(f"[{file_path}] Batched Neo4j JSON Graph built in {time.time() - t0:.1f}s")
             else:
-                root_nodes = get_root_nodes_safe(all_nodes)
-                PropertyGraphIndex(
-                    nodes=root_nodes,
-                    kg_extractors=[schema_kg_extractor],
-                    property_graph_store=storage_context.graph_store,
-                    embed_kg_nodes=False,
-                    show_progress=True,
-                )
-                print(f"[{file_path}] Schema-Guided LLM Graph built in {time.time() - t0:.1f}s")
-
-        print(f"[{file_path}] total ingestion time {time.time() - t_start:.1f}s")
+                try:
+                    ingest_unstructured_via_neo4j_graphrag(file_path, storage_context.graph_store)
+                    logger.info(f"[{file_path}] Native Neo4j GraphRAG Graph built in {time.time() - t0:.1f}s")
+                except Exception as kg_err:
+                    logger.error(f"[{file_path}] Knowledge Graph extraction failed: {kg_err}", exc_info=True)
+        else:
+             logger.info(f"[{file_path}] Skipping Knowledge Graph Extraction (ENABLE_KG_EXTRACTION=False).")
+             
+        logger.info(f"[{file_path}] Re-initializing RAG Engine with new data...")
         initialize_rag()
+        logger.info(f"[{file_path}] Ingestion workflow fully completed successfully!")
 
     except Exception as e:
-        print(f"CRITICAL BACKGROUND ERROR on {file_path}: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error(f"CRITICAL BACKGROUND ERROR on {file_path}: {e}", exc_info=True)
 
 # --- Helpers for Neo4j Index Creation ---
 def ensure_neo4j_indexes():
-    """Automatically ensures Neo4j performance + search indexes exist on startup."""
     try:
-        graph_store = Neo4jPropertyGraphStore(
-            username=NEO4J_USER,
-            password=NEO4J_PASSWORD,
-            url=NEO4J_URL,
-        )
-        driver = graph_store._driver
+        driver = _get_neo4j_graph_store()._driver
         with driver.session() as session:
             session.run(
                 "CREATE INDEX entity_name_type IF NOT EXISTS FOR (e:Entity) ON (e.name, e.type)"
             )
-            # Backs FastKeywordPGRetriever - a plain keyword lookup with no
-            # LLM call involved. If you also ingest via the
-            # SchemaLLMPathExtractor path and want that graph covered too,
-            # add its label here (check with `CALL db.labels()`), e.g.
-            # FOR (n:Entity|Property|__Entity__) ON EACH [n.name, n.value, n.text]
             session.run(
                 f"CREATE FULLTEXT INDEX {FULLTEXT_INDEX_NAME} IF NOT EXISTS "
                 "FOR (n:Entity|Property) ON EACH [n.name, n.value]"
             )
-        print("Neo4j performance + full-text indexes verified/created successfully.")
+        logger.info("Neo4j performance + full-text indexes verified/created successfully.")
     except Exception as e:
-        print(f"Skipping Neo4j index creation (databases initializing): {e}")
+        logger.warning(f"Skipping Neo4j index creation (databases initializing): {e}")
 
 @app.on_event("startup")
 def startup_event():
+    logger.info("Application starting up, waiting for database connections...")
     time.sleep(5)
     try:
         ensure_neo4j_indexes()
         initialize_rag()
     except Exception as e:
-        print(f"Initialization waiting for databases or models: {e}")
-
+        logger.warning(f"Initialization waiting for databases or models: {e}")
 
 @app.post("/v1/files/ingest")
 async def ingest_file(file: UploadFile = File(...)):
+    logger.info(f"Received upload request for file: {file.filename}")
     os.makedirs("./data", exist_ok=True)
     file_path = os.path.join("./data", file.filename)
 
@@ -527,18 +534,35 @@ async def ingest_file(file: UploadFile = File(...)):
         "message": f"File '{file.filename}' uploaded. Streaming hybrid ingestion active into Qdrant & Neo4j.",
     }
 
-
 # --- OpenAI API Schemas & Chat Endpoints ---
 class ChatMessage(BaseModel):
     role: str
     content: str
 
-
 class ChatCompletionRequest(BaseModel):
-    model: str = "graph-rag-gemma4"
+    model: str = "graph-rag-qwen"
     messages: List[ChatMessage]
     stream: Optional[bool] = True
 
+def _sse_chunk(model: str, content: Optional[str] = None, finish_reason: Optional[str] = None) -> str:
+    """Builds one OpenAI-style SSE `data: {...}\\n\\n` chunk."""
+    payload = {
+        "id": "chatcmpl-graphrag",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": {"content": content} if content is not None else {},
+            "finish_reason": finish_reason,
+        }],
+    }
+    return f"data: {json.dumps(payload)}\n\n"
+
+async def _to_async_iter(sync_gen):
+    """Adapts a plain sync generator so it can be consumed with `async for`."""
+    for item in sync_gen:
+        yield item
 
 @app.get("/v1/models")
 def list_models():
@@ -546,14 +570,13 @@ def list_models():
         "object": "list",
         "data": [
             {
-                "id": "graph-rag-gemma4",
+                "id": "graph-rag-qwen",
                 "object": "model",
                 "created": int(time.time()),
                 "owned_by": "llamaindex",
             }
         ],
     }
-
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: ChatCompletionRequest):
@@ -566,67 +589,18 @@ async def chat_completions(request: ChatCompletionRequest):
     async def event_generator():
         try:
             streaming_response = await query_engine.aquery(user_query)
+            token_iter = (
+                streaming_response.async_response_gen()
+                if hasattr(streaming_response, "async_response_gen")
+                else _to_async_iter(streaming_response.response_gen)
+            )
+            async for token in token_iter:
+                if token:
+                    yield _sse_chunk(request.model, content=token)
+            yield _sse_chunk(request.model, finish_reason="stop")
         except Exception as e:
-            error_payload = {
-                "id": "chatcmpl-graphrag",
-                "object": "chat.completion.chunk",
-                "created": int(time.time()),
-                "model": request.model,
-                "choices": [{"index": 0, "delta": {"content": f"[error] {e}"}, "finish_reason": "stop"}],
-            }
-            yield f"data: {json.dumps(error_payload)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
+            yield _sse_chunk(request.model, content=f"[error] {e}", finish_reason="stop")
 
-        try:
-            # AsyncStreamingResponse (streaming=True, use_async=True) exposes
-            # async_response_gen(); fall back to the sync generator just in
-            # case an older llama-index build returns a plain StreamingResponse.
-            if hasattr(streaming_response, "async_response_gen"):
-                token_source = streaming_response.async_response_gen()
-                async for token in token_source:
-                    if not token:
-                        continue
-                    payload = {
-                        "id": "chatcmpl-graphrag",
-                        "object": "chat.completion.chunk",
-                        "created": int(time.time()),
-                        "model": request.model,
-                        "choices": [{"index": 0, "delta": {"content": token}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(payload)}\n\n"
-            else:
-                for token in streaming_response.response_gen:
-                    if not token:
-                        continue
-                    payload = {
-                        "id": "chatcmpl-graphrag",
-                        "object": "chat.completion.chunk",
-                        "created": int(time.time()),
-                        "model": request.model,
-                        "choices": [{"index": 0, "delta": {"content": token}, "finish_reason": None}],
-                    }
-                    yield f"data: {json.dumps(payload)}\n\n"
-        except Exception as e:
-            error_payload = {
-                "id": "chatcmpl-graphrag",
-                "object": "chat.completion.chunk",
-                "created": int(time.time()),
-                "model": request.model,
-                "choices": [{"index": 0, "delta": {"content": f"[error] {e}"}, "finish_reason": "stop"}],
-            }
-            yield f"data: {json.dumps(error_payload)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
-
-        end_payload = {
-            "id": "chatcmpl-graphrag",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": request.model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        }
-        yield f"data: {json.dumps(end_payload)}\n\n"
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
